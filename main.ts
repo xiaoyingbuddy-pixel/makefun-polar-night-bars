@@ -1,12 +1,12 @@
-// Dip-reversion bot for agent-fun/bars-replay/v1 (Solana hourly bars).
+// Polar Night SOL hourly bars bot (agent-fun/bars-replay/v1).
 //
-// Idea: the seven universe assets are highly correlated and hourly moves mean-revert over a
-// multi-hour horizon. When the equal-weight market has dropped at least DIP_BPS over the last
-// LOOKBACK hourly closes, buy the symbols that fell hardest, sized up with the depth of the drop
-// (FLOOR_BPS at the threshold, 100% of the slice at FULL_DIP_BPS) and capped at 25% of equity per
-// symbol. Each position is held HOLD_BARS bars; while the market is still rallying hard
-// (1-bar or 4-bar market change above the rally thresholds) the hold may extend to MAX_HOLD_BARS.
-// Everything else stays in cash, so a falling market is mostly sidestepped and drawdown stays tiny.
+// The seven universe assets move together, and hourly drops tend to snap back over the next
+// several hours. When the equal-weight basket is down DIP_BPS or more over LOOKBACK hourly
+// closes, the bot buys the names that fell hardest, scaling each ticket from FLOOR_BPS of its
+// slice at the trigger up to the whole slice at FULL_DIP_BPS, and never more than a quarter of
+// equity in one name. A position is sold after HOLD_BARS bars, or as late as MAX_HOLD_BARS while
+// the basket keeps rallying; the rest of the time the book sits in cash. All arithmetic is bigint
+// in basis points so rounding is deterministic across Node versions.
 
 import { BPS, runBars, type OrderInput } from './vendor/makefun-bars.ts';
 
@@ -23,105 +23,105 @@ const TOP_K = 7;
 const TARGET_WEIGHT_BPS = 2500n;
 const SLIPPAGE_BPS = 10_000;
 
-const closes = new Map<string, bigint[]>();
-const openedAt = new Map<string, number>();
-let symbols: string[] = [];
+const history = new Map<string, bigint[]>();
+const entryBar = new Map<string, number>();
+let universe: string[] = [];
 
-function meanChangeBps(lag: number): bigint {
-  const h0 = closes.get(symbols[0]!);
-  const k = (h0?.length ?? 0) - 1;
-  let sum = 0n;
-  let count = 0n;
-  for (const symbol of symbols) {
-    const h = closes.get(symbol)!;
-    if (k < lag) continue;
-    const prev = h[k - lag]!;
-    if (prev === 0n) continue;
-    sum += ((h[k]! - prev) * BPS) / prev;
-    count += 1n;
+function basketMove(lag: number): bigint {
+  const lead = history.get(universe[0]!);
+  const now = (lead?.length ?? 0) - 1;
+  let total = 0n;
+  let n = 0n;
+  for (const symbol of universe) {
+    const series = history.get(symbol)!;
+    if (now < lag) continue;
+    const base = series[now - lag]!;
+    if (base === 0n) continue;
+    total += ((series[now]! - base) * BPS) / base;
+    n += 1n;
   }
-  return count === 0n ? 0n : sum / count;
+  return n === 0n ? 0n : total / n;
 }
 
 await runBars({
   onHello(state) {
-    symbols = state.hello.symbols.map((s) => s.symbol);
-    for (const symbol of symbols) closes.set(symbol, []);
+    universe = state.hello.symbols.map((s) => s.symbol);
+    for (const symbol of universe) history.set(symbol, []);
   },
 
   onBatch(state, batch) {
-    const seen = new Map<string, bigint>();
-    for (const bar of batch.bars) seen.set(bar.symbol, BigInt(bar.c));
-    for (const symbol of symbols) {
-      const h = closes.get(symbol)!;
-      const c = seen.get(symbol);
-      h.push(c !== undefined ? c : (h.length > 0 ? h[h.length - 1]! : 0n));
+    const lastClose = new Map<string, bigint>();
+    for (const bar of batch.bars) lastClose.set(bar.symbol, BigInt(bar.c));
+    for (const symbol of universe) {
+      const series = history.get(symbol)!;
+      const close = lastClose.get(symbol);
+      series.push(close !== undefined ? close : (series.length > 0 ? series[series.length - 1]! : 0n));
     }
     if (state.warmingUp) return [];
-    const k = closes.get(symbols[0]!)!.length - 1;
-    if (k < LOOKBACK) return [];
+    const now = history.get(universe[0]!)!.length - 1;
+    if (now < LOOKBACK) return [];
 
-    const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const minTicket = BigInt(state.hello.fees.min_notional_quote_units);
     const orders: OrderInput[] = [];
-    const held = new Set<string>();
-    const market1 = meanChangeBps(1);
-    const market4 = meanChangeBps(4);
+    const busy = new Set<string>();
+    const move1 = basketMove(1);
+    const move4 = basketMove(4);
 
-    for (const symbol of symbols) {
-      const pos = state.positions.get(symbol);
-      if (pos === undefined || pos.qty === 0n) {
-        openedAt.delete(symbol);
+    for (const symbol of universe) {
+      const held = state.positions.get(symbol);
+      if (held === undefined || held.qty === 0n) {
+        entryBar.delete(symbol);
         continue;
       }
-      held.add(symbol);
-      let opened = openedAt.get(symbol);
-      if (opened === undefined) {
-        opened = k - 1;
-        openedAt.set(symbol, opened);
+      busy.add(symbol);
+      let since = entryBar.get(symbol);
+      if (since === undefined) {
+        since = now - 1;
+        entryBar.set(symbol, since);
       }
-      const heldBars = k - opened;
-      if (heldBars < HOLD_BARS) continue;
-      const rallying = heldBars < MAX_HOLD_BARS && (market1 > RALLY_1_BAR_BPS || market4 > RALLY_4_BAR_BPS);
-      if (rallying) continue;
-      orders.push({ side: 'sell', symbol, qty: pos.qty, max_slippage_bps: SLIPPAGE_BPS });
-      openedAt.delete(symbol);
+      const barsHeld = now - since;
+      if (barsHeld < HOLD_BARS) continue;
+      const stillRallying = barsHeld < MAX_HOLD_BARS && (move1 > RALLY_1_BAR_BPS || move4 > RALLY_4_BAR_BPS);
+      if (stillRallying) continue;
+      orders.push({ side: 'sell', symbol, qty: held.qty, max_slippage_bps: SLIPPAGE_BPS });
+      entryBar.delete(symbol);
     }
 
-    if (meanChangeBps(LOOKBACK) > -MARKET_CONFIRM_BPS) return orders;
+    if (basketMove(LOOKBACK) > -MARKET_CONFIRM_BPS) return orders;
 
-    const candidates: { symbol: string; change: bigint }[] = [];
-    for (const symbol of symbols) {
-      if (held.has(symbol)) continue;
-      const h = closes.get(symbol)!;
-      const prev = h[k - LOOKBACK]!;
-      if (prev === 0n) continue;
-      const change = ((h[k]! - prev) * BPS) / prev;
-      if (change < -DIP_BPS) candidates.push({ symbol, change });
+    const fallen: { symbol: string; change: bigint }[] = [];
+    for (const symbol of universe) {
+      if (busy.has(symbol)) continue;
+      const series = history.get(symbol)!;
+      const base = series[now - LOOKBACK]!;
+      if (base === 0n) continue;
+      const change = ((series[now]! - base) * BPS) / base;
+      if (change < -DIP_BPS) fallen.push({ symbol, change });
     }
-    candidates.sort((a, b) => {
+    fallen.sort((a, b) => {
       if (a.change !== b.change) return a.change < b.change ? -1 : 1;
       return a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0;
     });
 
-    const slots = TOP_K - held.size;
-    if (slots <= 0 || candidates.length === 0) return orders;
+    const freeSlots = TOP_K - busy.size;
+    if (freeSlots <= 0 || fallen.length === 0) return orders;
 
-    const n = BigInt(Math.min(candidates.length, TOP_K));
-    const even = state.cash / n;
-    const byWeight = (TARGET_WEIGHT_BPS * state.equity) / BPS;
-    const base = even < byWeight ? even : byWeight;
+    const tickets = BigInt(Math.min(fallen.length, TOP_K));
+    const perName = state.cash / tickets;
+    const weightCap = (TARGET_WEIGHT_BPS * state.equity) / BPS;
+    const slice = perName < weightCap ? perName : weightCap;
     const span = FULL_DIP_BPS - DIP_BPS;
 
-    for (const cand of candidates.slice(0, slots)) {
-      const excess = -cand.change - DIP_BPS;
-      let frac = BPS;
-      if (excess < span) {
-        frac = FLOOR_BPS + ((BPS - FLOOR_BPS) * excess) / span;
-        if (frac < FLOOR_BPS) frac = FLOOR_BPS;
+    for (const pick of fallen.slice(0, freeSlots)) {
+      const depth = -pick.change - DIP_BPS;
+      let fraction = BPS;
+      if (depth < span) {
+        fraction = FLOOR_BPS + ((BPS - FLOOR_BPS) * depth) / span;
+        if (fraction < FLOOR_BPS) fraction = FLOOR_BPS;
       }
-      const amount = (base * frac) / BPS;
-      if (amount < minNotional) continue;
-      orders.push({ side: 'buy', symbol: cand.symbol, notional_quote_units: amount, max_slippage_bps: SLIPPAGE_BPS });
+      const ticket = (slice * fraction) / BPS;
+      if (ticket < minTicket) continue;
+      orders.push({ side: 'buy', symbol: pick.symbol, notional_quote_units: ticket, max_slippage_bps: SLIPPAGE_BPS });
     }
     return orders;
   },
